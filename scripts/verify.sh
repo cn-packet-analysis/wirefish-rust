@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 리눅스 실기 검증. docs/01-func/01-requirements.md 완료 정의와 필터·통계·장애 주입을 한 번에 돌린다.
 #   ./scripts/verify.sh [iface|--offline]   root로 실행하지 말 것 — 비-root 실패 경로를 확인한다.
-# 정답지는 tshark. 기대값의 사본은 여기 하나뿐이다 — 문서로 옮겨 적지 않는다.
+# 실기 필드 대조에는 tshark를 사용한다.
 # ponytail: set -e 대신 검사마다 && 체인. -e는 if 조건 안에서 어차피 꺼져 헛된 안심만 준다.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1                   # 어디서 실행해도 프로젝트 루트를 기준으로 검사한다
@@ -39,14 +39,19 @@ exits1_clean() {
 }
 
 say '정적 검사 (OS 무관)'
+cargo build --locked || exit 1
 
 no_send() {   # '! grep'은 파일 없음(코드 2)까지 통과로 뒤집는다. 코드를 받아 판정한다.
   local rc=0
-  grep -nE '\.(send|sendall|sendto)\(' ./src/*.py || rc=$?
+  grep -nE 'libc::(send|sendto|sendmsg|sendmmsg)\(|\.(send_to|sendmsg)\(' ./src/*.rs || rc=$?
   test "$rc" -eq 1                                  # 0=송신 호출 발견, 2=읽기 오류, 1=없음
 }
-selfcheck() { python3 src/capture.py >/dev/null; }
-tui_selfcheck() { python3 src/tui.py --selfcheck >/dev/null; }
+selfcheck() { ./target/debug/wirefish >/dev/null; }
+tui_selfcheck() { ./target/debug/wirefish tui --selfcheck >/dev/null; }
+invalid_count() {
+  exits1_clean ./target/debug/wirefish -i test0 -c 0 &&
+  exits1_clean ./target/debug/wirefish -i test0 -c -1
+}
 missing_tools() {
   local tool
   for tool in "$@"; do command -v "$tool" >/dev/null || printf '%s ' "$tool"; done
@@ -54,116 +59,74 @@ missing_tools() {
 try '완료정의5  소켓 송신 호출 없음' no_send
 try '완료정의4  무인자 자체 점검' selfcheck
 try 'TUI  오프라인 자체 점검' tui_selfcheck
-local_checks() {
-  PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
-import contextlib, io, os, pathlib, struct, subprocess, sys, tempfile
-from unittest.mock import Mock, patch
-import capture, selfcheck
-from parse import parse
+try '잘못된 캡처 개수에 한 줄 오류 출력' invalid_count
+try 'Rust 프레임 출력 및 pcap 대조' cargo test --locked
+try 'Rust CLI 소스 500줄' test "$(cat src/{capture,parse,output,selfcheck}.rs | wc -l)" -le 500
+judge_analysis() {
+  python3 - "$1" <<'PY'
+import os, pathlib, re, subprocess, sys
 
-# DNS: CNAME/AAAA 등 미지원 레코드는 건너뛰고 IN/A만 모은다.
-def dns_packet(records, question=None, qd=1):
-    question = selfcheck.dns()[12:] if question is None else question
-    return selfcheck.ip4(17, selfcheck.udp(struct.pack('!6H', 1, 0x8180, qd, len(records), 0, 0)
-                                        + question + b''.join(records)))
+root = pathlib.Path(sys.argv[1])
+dns_target = os.environ.get('DNS_TARGET', 'example.com').rstrip('.')
+trace_target = os.environ.get('TRACE_TARGET', '8.8.8.8')
 
-def rr(typ=1, cls=1, body=b'\x01\x02\x03\x04', size=None, name=b'\xc0\x0c'):
-    return name + struct.pack('!HHIH', typ, cls, 60, len(body) if size is None else size) + body
+def packets(name):
+    errors = (root / (name + '.capture.err')).read_text().splitlines()
+    assert not any(line.startswith('[ERROR]') for line in errors), errors
+    detail = (root / (name + '.capture.txt')).read_text()
+    for record in re.split(r'^\[Ethernet\] ', detail, flags=re.M)[1:]:
+        yield dict(re.findall(r'^ +\[(\w+)\]  (.*)$', record, flags=re.M))
 
-for records, expected in (([rr(5, body=b'\xc0\x0c'), rr()], ['1.2.3.4']),
-                          ([rr(28, body=b'\0' * 16), rr(cls=3)], []), ([], [])):
-    p = parse(0, dns_packet(records))
-    assert p['error'] is None and p['dns']['answers'] == expected, p
-for record in (rr(size=3, body=b'abc'), rr(size=5), rr()[:5], rr(name=b'\xc0\xff'),
-               rr(name=b'\xc0\x1d')):  # 29 = 응답 시작 위치, 자기 자신을 가리키는 포인터
-    assert parse(0, dns_packet([record]))['error'], record
-question = selfcheck.dns()[12:]
-p = parse(0, dns_packet([rr()], question * 2, qd=2))
-assert p['error'] is None and p['dns']['answers'] == ['1.2.3.4'], p
-assert parse(0, dns_packet([], question[:-1], qd=1))['error']
+for name in ('nslookup', 'curl', 'ping', 'traceroute'):
+    assert (root / (name + '.exit')).read_text().strip() == '0', name + ' failed'
+dns = [p['DNS'].split() for p in packets('dns') if 'DNS' in p]
+dns = [(int(row[1].split('=')[1], 16), row[5].split('=')[1])
+       for row in dns if row[3] == dns_target]
+assert any(not flags & 0x8000 for flags, _ in dns), 'DNS query missing'
+answers = [addr for flags, values in dns if flags & 0x8000 and values != '-'
+           for addr in values.split(',')]
+lookup = (root / 'nslookup.txt').read_text()
+assert answers and all(a in lookup for a in answers), 'DNS answer mismatch'
 
-sources = [pathlib.Path('src') / n for n in ('capture.py', 'parse.py', 'output.py', 'selfcheck.py')]
-assert sum(len(p.read_text().splitlines()) for p in sources) <= 500
+http = [(p, p['TCP'].split()) for p in packets('http') if 'TCP' in p]
+http = [(p, tcp) for p, tcp in http if '80' in (tcp[0], tcp[2])]
+flags = {flag for _, tcp in http for flag in tcp[4].split('=')[1].split(',')}
+assert 'SYN' in flags, 'TCP SYN missing'
+assert flags & {'FIN', 'RST'}, 'TCP termination missing'
+assert any(p.get('HTTP', '').startswith('GET ') for p, _ in http), 'HTTP request missing'
+assert any(p.get('HTTP', '').startswith('HTTP/') for p, _ in http), 'HTTP response missing'
+sessions = (root / 'netstat.txt').read_text()
+ends = [(f'{ip[0]}:{tcp[0]}', f'{ip[2]}:{tcp[2]}')
+        for p, tcp in http if 'IPv4' in p and tcp[2] == '80' for ip in [p['IPv4'].split()]]
+assert any(re.search(r'\b' + re.escape(src) + r'\s+' + re.escape(dst)
+                     + r'\s+(ESTABLISHED|TIME_WAIT|CLOSE_WAIT|FIN_WAIT1|FIN_WAIT2|LAST_ACK|CLOSING)\b',
+                     sessions) for src, dst in ends), 'matching netstat session missing'
+assert (root / 'http.stream.txt').is_file(), 'HTTP stream export missing'
 
-def run(args, sock):
-    out, err = io.StringIO(), io.StringIO()
-    code = 0
-    with patch('sys.argv', ['capture.py', '-i', 'test0', *args]), \
-         patch('capture.open_socket', return_value=sock), \
-         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            capture.main()
-        except SystemExit as e:
-            code = 1
-            assert isinstance(e.code, str) and len(e.code.splitlines()) == 1
-    sock.close.assert_called_once()
-    if 'malformed=ipv4' in out.getvalue():
-        assert err.getvalue().count('[ERROR] ipv4: truncated\n') == 1
-    return code, out.getvalue()
+pings = [p['ICMP'].split() for p in packets('ping') if 'ICMP' in p]
+reqs = {tuple(row[3:5]) for row in pings if row[0] == 'type=8' and len(row) == 5}
+reps = {tuple(row[3:5]) for row in pings if row[0] == 'type=0' and len(row) == 5}
+assert reqs & reps, 'matching ICMP Echo request/reply pair missing'
 
-with tempfile.TemporaryDirectory() as d:
-    path = str(pathlib.Path(d) / 'test.pcap')
-    sock = Mock()
-    frames = [selfcheck.ip4(6, selfcheck.tcp(sport=22)), selfcheck.TRUNCATED, selfcheck.TCP_SYN]
-    sock.recvfrom.side_effect = [InterruptedError(), *((f, None) for f in frames)]
-    code, out = run(['-c', '2', '-w', path], sock)
-    assert code == 0 and len(out.splitlines()) == 3 and 'captured 2' in out
-    assert 'malformed=ipv4' in out and 'truncated' not in out
-    data = pathlib.Path(path).read_bytes()
-    assert struct.unpack('<IHHiIII', data[:24]) == (0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
-    offset = 24
-    for frame in frames[1:]:
-        sec, usec, size, original = struct.unpack_from('<IIII', data, offset)
-        assert 0 <= usec < 1000000 and size == original == len(frame)
-        assert data[offset + 16:offset + 16 + size] == frame
-        offset += 16 + size
-    assert offset == len(data)
+trace = list(packets('trace'))
+assert any(p['IPv4'].split()[2] == trace_target and 33434 <= int(p['UDP'].split()[2]) <= 33534
+           for p in trace if 'UDP' in p), 'traceroute UDP probe missing'
+quoted_udp = [p['Quoted'].split() for p in trace
+              if 'Quoted' in p and p['ICMP'].split()[0] in ('type=11', 'type=3')]
+assert any(len(row) == 9 and row[2] == trace_target and row[4] == 'proto=17'
+           and 33434 <= int(row[8]) <= 33534 for row in quoted_udp), \
+    'ICMP response quoting traceroute probe missing (wirefish)'
+quoted = subprocess.run(['tshark', '-r', str(root / 'trace.pcap'), '-Y',
+                         f'(icmp.type == 11 || icmp.type == 3) && ip.dst == {trace_target} && udp.dstport >= 33434 && udp.dstport <= 33534',
+                         '-T', 'fields', '-e', 'frame.number'], capture_output=True, text=True, check=True)
+assert quoted.stdout.strip(), 'ICMP response quoting traceroute probe missing (tshark)'
+PY
+}
 
-for failure, expected in ((KeyboardInterrupt(), 0), (OSError('receive failed'), 1)):
-    sock = Mock()
-    sock.recvfrom.side_effect = failure
-    code, out = run([], sock)
-    assert code == expected and (expected or 'captured 0' in out)
-
-writer, sock = Mock(), Mock()
-sock.recvfrom.return_value = (selfcheck.TCP_SYN, None)
-writer.write.side_effect = OSError('disk full\nmessage')
-with patch('capture.PcapWriter', return_value=writer):
-    assert run(['-w', 'unused'], sock)[0] == 1
-writer.close.assert_called_once()
-
-def expect_err(exc_type, fn, *args):
-    try:
-        fn(*args)
-    except exc_type as e:
-        return e
-    raise AssertionError(f'expected {exc_type.__name__}')
-
-for bad_c in ('0', '-1'):
-    with patch('sys.argv', ['capture.py', '-i', 'test0', '-c', bad_c]):
-        e = expect_err(SystemExit, capture.main)
-        assert isinstance(e.code, str) and len(e.code.splitlines()) == 1
-
-writer = Mock()
-with patch('sys.argv', ['capture.py', '-i', 'bad0', '-w', 'unused']), \
-     patch('capture.PcapWriter', return_value=writer), \
-     patch('capture.open_socket', side_effect=OSError('open failed')):
-    e = expect_err(SystemExit, capture.main)
-    assert isinstance(e.code, str) and len(e.code.splitlines()) == 1
-writer.close.assert_called_once()
-
-sock = Mock()
-sock.bind.side_effect = OSError('bad interface')
-with patch('capture.sys.platform', 'linux'), patch('capture.socket.AF_PACKET', 17, create=True), \
-     patch('capture.socket.socket', return_value=sock):
-    expect_err(OSError, capture.open_socket, 'bad0')
-sock.close.assert_called_once()
-
-f = Mock()
-f.write.side_effect = OSError('header write failed')
-with patch('builtins.open', return_value=f):
-    expect_err(OSError, capture.PcapWriter, 'unused')
-f.close.assert_called_once()
+local_checks() (
+  export -f judge_analysis
+  python3 - <<'PY'
+import os, pathlib, subprocess, tempfile
 
 # 네트워크 없이 수집·명령어 실패 보존·캡처 실패·덮어쓰기 방지를 검사한다.
 with tempfile.TemporaryDirectory() as d:
@@ -178,7 +141,7 @@ with tempfile.TemporaryDirectory() as d:
         'curl': 'echo "HTTP/1.1 200 OK"', 'netstat': 'echo "tcp session"',
         'ping': 'echo "64 bytes from 8.8.8.8: icmp_seq=1 ttl=57 time=1.2 ms"',
         'traceroute': 'echo "1 192.0.2.1"',
-        'sleep': 'exec /bin/sleep 0.01', 'tshark': 'echo 0',
+        'sleep': 'exec /bin/sleep 0.01', 'tshark': 'if [ "${MOCK_EMPTY_TSHARK:-0}" = 0 ]; then echo 1; fi',
         'timeout': '''if [ "$1" != -s ]; then shift; exec "$@"; fi
 if [ "${MOCK_CAPTURE_FAILURE:-0}" = 1 ]; then echo "capture failed" >&2; exit 1; fi
 while [ "$#" -gt 0 ]; do
@@ -213,53 +176,54 @@ echo 'captured 1'
     assert (failed_command / 'nslookup.exit').read_text().strip() == '2'
     assert collect(folder / 'failed-capture', MOCK_CAPTURE_FAILURE='1').returncode != 0
 
-    # 실기 판정도 합성 pcap으로 통과·주소 불일치·ICMP 누락을 구분한다.
+    # 기준 출력으로 정상 기록을 구성하고 일치하지 않는 기록을 거부하는지 확인한다.
     evidence = folder / 'evidence'
     evidence.mkdir()
-    def pcap(name, frames):
-        with contextlib.closing(capture.PcapWriter(evidence / (name + '.pcap'))) as writer:
-            for frame in frames:
-                writer.write(0, frame)
-    pcap('dns', [selfcheck.DNS_QUERY, dns_packet([rr()])])
-    pcap('http', [selfcheck.TCP_SYN,
-                  selfcheck.ip4(6, selfcheck.tcp(flags=0x18, body=b'GET / HTTP/1.1\r\n')),
-                  selfcheck.ip4(6, selfcheck.tcp(sport=80, dport=52134, flags=0x18,
-                                               body=b'HTTP/1.1 200 OK\r\n')),
-                  selfcheck.ip4(6, selfcheck.tcp(flags=0x11))])
-    echo_req = selfcheck.ip4(1, struct.pack('!BBHHH', 8, 0, 0, 7, 1) + b'abcd')
-    echo_rep = selfcheck.ip4(1, struct.pack('!BBHHH', 0, 0, 0, 7, 1) + b'abcd', src='8.8.8.8', dst='192.168.0.5')
-    pcap('ping', [echo_req, echo_rep])
-    probe = selfcheck.ip4(17, selfcheck.udp(b'probe', dport=33434), ttl=1)
-    reply11 = selfcheck.ip4(1, struct.pack('!BBHI', 11, 0, 0, 0) + probe[14:42], src='192.168.0.1', dst='192.168.0.5')
-    reply3 = selfcheck.ip4(1, struct.pack('!BBHI', 3, 3, 0, 0) + probe[14:42], src='8.8.8.8', dst='192.168.0.5')
-    pcap('trace', [probe, reply11, reply3])
+    reference = pathlib.Path('scripts/reference-output.txt').read_text().strip().split('\n\n')
+
+    def capture(name, records):
+        details = [packet.split('\n', 1)[1] for packet in records]
+        (evidence / (name + '.capture.txt')).write_text('\n'.join(details) + '\n')
+        (evidence / (name + '.capture.err')).touch()
+
+    capture('dns', reference[2:4])
+    fin = reference[4].replace('flags=SYN', 'flags=FIN,ACK')
+    capture('http', [*reference[4:8], fin])
+    capture('ping', reference[9:11])
+    probe = reference[2].split('      [DNS]', 1)[0].rstrip().replace('53001 → 53', '51001 → 33434')
+    capture('trace', [probe, *reference[11:13]])
     for name in ('nslookup', 'curl', 'ping', 'traceroute'):
         (evidence / (name + '.exit')).write_text('0\n')
-    (evidence / 'nslookup.txt').write_text('example.com 1.2.3.4\n')
-    (evidence / 'ping.txt').write_text('64 bytes from 8.8.8.8: icmp_seq=1 ttl=57 time=1.2 ms\n')
+    (evidence / 'nslookup.txt').write_text('example.com 93.184.216.34 93.184.216.35\n')
     (evidence / 'http.stream.txt').write_text('GET / HTTP/1.1\nHTTP/1.1 200 OK\n')
     session = evidence / 'netstat.txt'
-    session.write_text('tcp 0 0 192.168.0.5:52134 8.8.8.8:80 TIME_WAIT\n')
-    verifier = pathlib.Path('scripts/verify.sh').read_text().split('python3 - "$T/analysis" <<\'PY\'\n')[1].split('\nPY\n')[0]
+    session.write_text('tcp 0 0 192.168.0.5:52134 93.184.216.34:80 TIME_WAIT\n')
+
     def judge(**extra):
-        return subprocess.run([sys.executable, '-', str(evidence)], input=verifier,
+        return subprocess.run(['bash', '-c', 'judge_analysis "$1"', 'bash', str(evidence)],
                               env=dict(env, **extra), capture_output=True, text=True, timeout=10)
+
     checked = judge()
     assert checked.returncode == 0, checked.stderr
     assert judge(TRACE_TARGET='1.1.1.1').returncode != 0
     assert judge(DNS_TARGET='other.example').returncode != 0
-    session.write_text('tcp 0 0 192.168.0.5:9999 8.8.8.8:80 TIME_WAIT\n')
+    assert judge(MOCK_EMPTY_TSHARK='1').returncode != 0
+    capture_error = evidence / 'dns.capture.err'
+    capture_error.write_text('[ERROR] dns: truncated header\n')
     assert judge().returncode != 0
-    session.write_text('tcp 0 0 192.168.0.5:52134 8.8.8.8:80 ESTABLISHED\n')
-    assert judge().returncode == 0  # TIME_WAIT만 정답으로 강제하지 않는다.
-    pcap('ping', [echo_req])
+    capture_error.write_text('')
+    session.write_text('tcp 0 0 192.168.0.5:9999 93.184.216.34:80 TIME_WAIT\n')
     assert judge().returncode != 0
-    pcap('ping', [echo_req, echo_rep])
-    pcap('trace', [probe])
+    session.write_text('tcp 0 0 192.168.0.5:52134 93.184.216.34:80 ESTABLISHED\n')
+    assert judge().returncode == 0
+    capture('ping', reference[9:10])
+    assert judge().returncode != 0
+    capture('ping', reference[9:11])
+    capture('trace', [probe])
     assert judge().returncode != 0
 PY
-}
-try '소스 500줄·모의 캡처·pcap·오류 정리·분석 수집/판정' local_checks
+)
+try '분석 모의 수집·판정' local_checks
 try '분석 수집 스크립트 문법' bash -n scripts/collect-analysis.sh
 
 OFFLINE=0
@@ -283,7 +247,7 @@ if [ "$OFFLINE" -eq 1 ] || [ -z "$IFACE" ] || [ -n "$lack" ]; then
   fi
 else
   say "실기 검증 — iface=$IFACE gw=${GW:-없음}"
-  sudo -v || { echo '  sudo 실패. setcap cap_net_raw+ep $(which python3) 도 가능'; exit 1; }
+  sudo -v || { echo '  sudo 실패. setcap cap_net_raw+ep ./target/debug/wirefish 도 가능'; exit 1; }
 
   # 검증 내내 트래픽을 흘린다. ponytail: 종료 시 kill만. 자식 ping·curl은 -W1/-m2로 알아서 끝난다.
   traffic() { while :; do
@@ -295,10 +259,10 @@ else
   # 저장·복원이 엇갈려 raw가 남고 출력이 계단처럼 밀린다. ARP는 c3의 sudo 안에서 만든다.
   traffic & TRAFFIC=$!
 
-  # 모든 캡처에 시간 제한. -s INT면 capture.py가 KeyboardInterrupt로 정상 종료해 통계까지 찍고,
-  # --preserve-status가 timeout의 124 대신 capture.py의 종료 코드를 그대로 넘긴다.
+  # 모든 캡처에 시간 제한. -s INT면 wirefish가 SIGINT로 정상 종료해 통계까지 찍고,
+  # --preserve-status가 timeout의 124 대신 wirefish의 종료 코드를 그대로 넘긴다.
   cap() { local s=$1; shift
-    sudo timeout -s INT --preserve-status "$s" python3 src/capture.py -i "$IFACE" "$@"; }
+    sudo timeout -s INT --preserve-status "$s" ./target/debug/wirefish -i "$IFACE" "$@"; }
 
   c1() { local out
          cap 30 -c 50 -w "$T/c1.pcap" > "$T/c1.txt" &&
@@ -327,7 +291,7 @@ else
   # 종료 요약을 라벨로 읽는다(위치가 아니라). captured N | TCP n UDP n ICMP n ARP n other n
   # ARP는 캡처와 같은 sudo 안에서 만든다(위 traffic 주석). arping은 20초 뒤 스스로 끝난다.
   c3() { sudo sh -c '[ -n "$2" ] && { sleep 0.2; arping -c 20 -I "$1" "$2"; } </dev/null >/dev/null 2>&1 &
-           exec timeout -s INT --preserve-status 45 python3 src/capture.py -i "$1" -c 60' \
+           exec timeout -s INT --preserve-status 45 ./target/debug/wirefish -i "$1" -c 60' \
            sh "$IFACE" "$GW" > "$T/c3.txt" &&
          tail -1 "$T/c3.txt" | awk '{for (i = 1; i < NF; i++) v[$i] = $(i + 1)}
            END {exit !(v["TCP"] > 0 && v["UDP"] > 0 && v["ICMP"] > 0 && v["ARP"] > 0)}'; }
@@ -352,13 +316,14 @@ else
   say '장애 주입'
   sigint() { cap 5 > "$T/int.txt" 2>"$T/int.err" &&
              grep -q '^captured ' "$T/int.txt" && ! grep -q Traceback "$T/int.err"; }
-  try '장애  -i nosuch0' exits1_clean sudo timeout 10 python3 src/capture.py -i nosuch0
+  try '장애  -i nosuch0' exits1_clean sudo timeout 10 ./target/debug/wirefish -i nosuch0
   try '장애  -w /nosuchdir/x.pcap (캡처 시작 전)' \
-      exits1_clean sudo timeout 10 python3 src/capture.py -i "$IFACE" -w /nosuchdir/x.pcap
+      exits1_clean sudo timeout 10 ./target/debug/wirefish -i "$IFACE" -w /nosuchdir/x.pcap
   try '장애  Ctrl-C 후 통계 출력 + 종료 코드 0' sigint
   if [ "$(id -u)" -eq 0 ]; then meh '장애  비-root 권한 실패' 'root로 실행 중이다'
-  else try '장애  비-root 권한 실패' exits1_clean timeout 10 python3 src/capture.py -i "$IFACE"; fi
+  else try '장애  비-root 권한 실패' exits1_clean timeout 10 ./target/debug/wirefish -i "$IFACE"; fi
 fi
+
 
 stop_traffic
 say '과제 명령어 연계 검증'
@@ -372,60 +337,7 @@ if [ "$OFFLINE" -eq 1 ] || [ "$(uname -s)" != Linux ] || [ -z "$IFACE" ] || [ -n
 else
   analysis_checks() {
     ./scripts/collect-analysis.sh "$IFACE" "$T/analysis" || return 1
-    PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" python3 - "$T/analysis" <<'PY'
-import os, pathlib, re, struct, subprocess, sys
-from parse import parse
-
-root = pathlib.Path(sys.argv[1])
-dns_target = os.environ.get('DNS_TARGET', 'example.com').rstrip('.')
-trace_target = os.environ.get('TRACE_TARGET', '8.8.8.8')
-def packets(name):
-    data = (root / (name + '.pcap')).read_bytes()
-    assert len(data) >= 24 and data[:4] == b'\xd4\xc3\xb2\xa1', name
-    offset, result = 24, []
-    while offset < len(data):
-        _, _, size, _ = struct.unpack_from('<IIII', data, offset)
-        raw = data[offset + 16:offset + 16 + size]
-        assert len(raw) == size
-        p = parse(0, raw)
-        assert not p['error'], p['error']
-        result.append(p)
-        offset += 16 + size
-    return result
-
-for name in ('nslookup', 'curl', 'ping', 'traceroute'):
-    assert (root / (name + '.exit')).read_text().strip() == '0', name + ' failed'
-dns = [p['dns'] for p in packets('dns') if 'dns' in p and p['dns']['qname'] == dns_target]
-assert any(not d['flags'] & 0x8000 for d in dns), 'DNS query missing'
-answers = [a for d in dns if d['flags'] & 0x8000 for a in d['answers']]
-assert answers and all(a in (root / 'nslookup.txt').read_text() for a in answers), 'DNS answer mismatch'
-http = [p for p in packets('http') if 'tcp' in p and 80 in (p['tcp']['sport'], p['tcp']['dport'])]
-assert any('SYN' in p['tcp']['flags'] for p in http), 'TCP SYN missing'
-assert any(set(p['tcp']['flags']) & {'FIN', 'RST'} for p in http), 'TCP termination missing'
-assert any(p.get('http', {}).get('line', '').startswith('GET ') for p in http), 'HTTP request missing'
-assert any(p.get('http', {}).get('line', '').startswith('HTTP/') for p in http), 'HTTP response missing'
-sessions = (root / 'netstat.txt').read_text()
-assert any(re.search(r'\b' + re.escape(p['ipv4']['src'] + ':' + str(p['tcp']['sport'])) + r'\s+'
-                     + re.escape(p['ipv4']['dst'] + ':' + str(p['tcp']['dport']))
-                     + r'\s+(ESTABLISHED|TIME_WAIT|CLOSE_WAIT|FIN_WAIT1|FIN_WAIT2|LAST_ACK|CLOSING)\b', sessions)
-           for p in http if p['tcp']['dport'] == 80), 'matching netstat session missing'
-assert (root / 'http.stream.txt').is_file(), 'HTTP stream export missing'
-pings = [p['icmp'] for p in packets('ping') if 'icmp' in p and 'id' in p['icmp']]
-reqs = {(d['id'], d['seq']) for d in pings if d['type'] == 8}
-reps = {(d['id'], d['seq']) for d in pings if d['type'] == 0}
-assert reqs and (reqs & reps), 'matching ICMP Echo request/reply pair missing'
-trace = packets('trace')
-assert any(p.get('ipv4', {}).get('dst') == trace_target and
-           33434 <= p.get('udp', {}).get('dport', 0) <= 33534 for p in trace), 'traceroute UDP probe missing'
-assert any(p.get('icmp', {}).get('type') in (11, 3) and
-           p['icmp'].get('quoted', {}).get('dst') == trace_target and
-           33434 <= p['icmp'].get('quoted', {}).get('dport', 0) <= 33534
-           for p in trace), 'ICMP response quoting traceroute probe missing (parser)'
-quoted = subprocess.run(['tshark', '-r', str(root / 'trace.pcap'), '-Y',
-                         f'(icmp.type == 11 || icmp.type == 3) && ip.dst == {trace_target} && udp.dstport >= 33434 && udp.dstport <= 33534',
-                         '-T', 'fields', '-e', 'frame.number'], capture_output=True, text=True, check=True)
-assert quoted.stdout.strip(), 'ICMP response quoting traceroute probe missing (tshark)'
-PY
+    judge_analysis "$T/analysis"
   }
   try '명령어 출력·DNS 응답·HTTP 흐름·세션 상태·ping·traceroute' analysis_checks
 fi

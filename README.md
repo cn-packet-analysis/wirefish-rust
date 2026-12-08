@@ -2,31 +2,31 @@
 
 <img src="docs/assets/icon.png" alt="wirefish icon" width="96" />
 
-네트워크 프레임의 캡슐화와 계층별 프로토콜을 분석하는 수신 전용 패킷 캡처 CLI·TUI 도구다. Ethernet·IPv4·ARP·TCP·UDP·ICMP 파싱, 포트 기반 HTTP·DNS 식별, pcap 저장, `curses` 기반 3-패널 TUI를 지원한다([소스 구조](docs/03-tech/01-architecture.md#소스-구조)).
+wirefish는 네트워크 프레임의 캡슐화와 계층별 프로토콜을 분석하는 수신 전용 패킷 캡처 CLI·TUI 도구다.
 
 ![wirefish 핵심 기능](docs/assets/key-features.svg)
 
 ## 기술 스택
 
-Python 3.10 이상 표준 라이브러리만 사용하며, 실시간 캡처는 Linux `AF_PACKET/SOCK_RAW` 기반이다([실행 환경과 제약](docs/01-func/01-requirements.md#실행-환경과-제약)).
+CLI와 TUI는 Rust로 구현했다. 실시간 캡처는 Linux `AF_PACKET/SOCK_RAW` 기반이다.
 
 ![wirefish 시스템 아키텍처](docs/assets/architecture.svg)
 
 ## 시작하기
 
-루트에서 버전과 무인자 자체 점검을 확인한다(외부 패키지 불필요). 실시간 캡처는 Linux와 root(또는 `CAP_NET_RAW`) 권한이 필요하며 `ip -br link`로 인터페이스를 확인한다.
+Rust stable과 Cargo가 설치된 환경에서 아래 명령을 실행한다. 첫 빌드에는 크레이트 다운로드가 필요하다. 실시간 캡처는 Linux와 root(또는 `CAP_NET_RAW`) 권한이 필요하며 `ip -br link`로 인터페이스를 확인한다.
 
 ```bash
-python3 -V
-python3 src/capture.py
-python3 src/capture.py --help
+cargo build --release --locked
+./target/release/wirefish
+./target/release/wirefish --help
 ```
 
 ## 사용 방법
 
 ```bash
-sudo python3 src/capture.py -i eth0 -c 50 -v -w capture.pcap
-sudo python3 src/capture.py -i eth0 -p tcp --port 80 -c 20
+sudo ./target/release/wirefish -i eth0 -c 50 -v -w capture.pcap
+sudo ./target/release/wirefish -i eth0 -p tcp --port 80 -c 20
 ```
 
 | 옵션 | 의미 |
@@ -39,7 +39,7 @@ sudo python3 src/capture.py -i eth0 -p tcp --port 80 -c 20
 | `-v` | 계층별 상세 출력(IPv4 `id`, ICMP Echo `id`/`seq`·`[Quoted]`, DNS 전체 hex 포함) |
 | `-w` | 필터 통과 패킷의 pcap 저장 경로 |
 
-기본 출력은 패킷당 1줄이며 `Ctrl-C` 종료 시 통계를 출력한다([출력과 오류 처리](docs/01-func/01-requirements.md#출력과-오류-처리)). Linux에서 5종 명령어(`nslookup`·`curl`·`netstat`·`ping`·`traceroute`)의 출력과 캡처·pcap을 일괄 수집할 때는 다음 스크립트를 실행한다(`DNS_TARGET`, `DNS_SERVER`, `HTTP_URL`, `HTTP_HOST`, `PING_TARGET`, `TRACE_TARGET`, `TRACE_HOPS`, `TRACE_PROBES` 환경변수로 대상을 지정할 수 있다).
+Linux에서 과제 명령어 5종의 출력과 캡처·pcap을 일괄 수집한다. 수집 대상은 [스크립트](scripts/collect-analysis.sh)의 환경변수로 지정한다.
 
 ```bash
 ./scripts/collect-analysis.sh eth0 /tmp/com-net-analysis-01
@@ -47,12 +47,12 @@ sudo python3 src/capture.py -i eth0 -p tcp --port 80 -c 20
 
 ### TUI 모드
 
-Wireshark 스타일 3-패널(패킷 목록·계층별 상세·Hex/ASCII 덤프) TUI는 Python 표준 `curses`만 사용하며 Linux와 macOS 터미널에서 바로 실행할 수 있다.
+TUI 데모와 pcap 열기는 Linux와 macOS 터미널에서 실행할 수 있다.
 
 ```bash
-python3 src/tui.py                                  # 샘플 데모 패킷으로 즉시 체험
-python3 src/tui.py -r capture.pcap                  # 저장된 pcap 파일 오프라인 분석
-sudo python3 src/tui.py -i eth0 -p tcp -w out.pcap  # Linux 실시간 캡처 + pcap 저장
+./target/release/wirefish tui                                  # 샘플 데모 패킷으로 즉시 체험
+./target/release/wirefish tui -r capture.pcap                  # 저장된 pcap 파일 오프라인 분석
+sudo ./target/release/wirefish tui -i eth0 -p tcp -w out.pcap  # Linux 실시간 캡처 + pcap 저장
 ```
 
 | 키 | 동작 |
@@ -66,18 +66,20 @@ sudo python3 src/tui.py -i eth0 -p tcp -w out.pcap  # Linux 실시간 캡처 + p
 
 ## 테스트
 
+검증 스크립트는 수집 결과를 검사할 때 Python 3.10 이상을 사용한다.
+
 일반 사용자 셸에서 실행한다(비-root 캡처 실패도 검증하므로 스크립트 자체를 root로 실행하지 않는다; 상세는 [검증 전략](docs/04-test/01-verification.md#검증-전략)).
 
 ```bash
-./scripts/verify.sh
-python3 src/tui.py --selfcheck
+./scripts/verify.sh --offline
+cargo run --locked -- tui --selfcheck
 sudo -v && ./scripts/verify.sh eth0
 ```
 
 ## 관련 문서
 
 - [작업 지침](AGENTS.md): 작업 순서와 문서 관리 규칙.
-- [3차 과제설명서](docs/3차-과제설명서.pdf): 3차 과제 원본 PDF.
+- [3차 과제설명서](docs/3차-과제설명서.pdf): 과제 원본이다. [8쪽](docs/3차-과제설명서.pdf#page=8)은 소스·빌드 파일 ZIP, 분석결과서 PDF, 내레이션을 포함한 12분 이내 영상 링크의 제출 형식을 정한다. [9쪽](docs/3차-과제설명서.pdf#page=9)에서 평가 항목과 배점을 확인할 수 있다.
 
 ### 문서 분류 기준
 

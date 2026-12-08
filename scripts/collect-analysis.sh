@@ -8,10 +8,11 @@ if [ "${1:-}" = '--help' ]; then
 fi
 [ "$#" -eq 2 ] || { echo '인터페이스와 새 결과 디렉터리가 필요합니다.' >&2; exit 1; }
 [ "$(uname -s)" = Linux ] || { echo 'Linux 실습 환경에서 실행하세요.' >&2; exit 1; }
-for tool in python3 ip nslookup curl netstat ping traceroute tshark timeout sudo; do
+for tool in cargo ip nslookup curl netstat ping traceroute tshark timeout sudo; do
   command -v "$tool" >/dev/null || { echo "필요한 도구가 없습니다: $tool" >&2; exit 1; }
 done
 cd "$(dirname "$0")/.."
+cargo build --locked
 iface=$1 out=$2
 : "${DNS_TARGET:=example.com}" "${DNS_SERVER:=8.8.8.8}" "${HTTP_URL:=http://example.com/}" \
   "${HTTP_HOST:=example.com}" "${PING_TARGET:=8.8.8.8}" "${TRACE_TARGET:=8.8.8.8}" \
@@ -25,7 +26,7 @@ capture_pid='' curl_pid=''
 # 실패 시에도 timeout이 캡처를 종료할 때까지 기다려 파일과 소켓을 닫는다.
 trap 'for pid in "$capture_pid" "$curl_pid"; do [ -n "$pid" ] && wait "$pid" || :; done' EXIT
 
-{ date -Is; uname -a; python3 -V; ip -br addr; ip route; cat /etc/resolv.conf; } > "$out/environment.txt"
+{ date -Is; uname -a; cargo --version; ip -br addr; ip route; cat /etc/resolv.conf; } > "$out/environment.txt"
 
 run_command() {
   local name=$1 code=0; shift
@@ -36,7 +37,7 @@ run_command() {
 
 start_capture() {
   local name=$1
-  sudo -n timeout -s INT -k 3 --preserve-status "$CAPTURE_SEC" python3 src/capture.py \
+  sudo -n timeout -s INT -k 3 --preserve-status "$CAPTURE_SEC" ./target/debug/wirefish \
     -i "$iface" -v -w "$out/$name.pcap" > "$out/$name.capture.txt" 2> "$out/$name.capture.err" &
   capture_pid=$!
   for ((i=0; i<100; i++)); do

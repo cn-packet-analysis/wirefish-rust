@@ -1,36 +1,39 @@
 # 테스트 명세
 
-완료 기준: [요구사항](../01-func/01-requirements.md) · 구조·남은 작업: [기술 구조](../03-tech/01-architecture.md) · 실행: [루트 README](../../README.md#테스트)
+[요구사항](../01-func/01-requirements.md#완료-기준)은 완료 기준을, [README](../../README.md#테스트)는 현재 검사 명령을 설명한다.
 
 ## 검증 전략
 
-CI는 무인자 자체 점검(`capture.py`), TUI 자체 점검(`tui.py --selfcheck`), 오프라인 정적·모의 검사(`verify.sh --offline`)를 실행하며, 캡처 권한·외부 트래픽·`tshark`·Wireshark가 필요한 실기 검사는 Linux에서 별도 수행한다.
+CI는 CLI·TUI 자체 점검과 오프라인 정적·모의 검사를 실행한다. 캡처 권한과 트래픽이 필요한 실기 검사는 Linux에서 수행한다.
 
 ### OS 공통 검사
 
-[README 테스트](../../README.md#테스트) 명령으로 코드 500줄 상한, 송신 호출 부재, 고정·경계 프레임 파싱(ICMP Echo `id`/`seq` 및 Type 3/11 내부 인용 IPv4·UDP 포함), DNS 압축 이름·다중 응답·미지원 타입·절단 레코드, 모의 수신·pcap 저장·5종 분석 수집/판정, `stdout/stderr` 분리, 자원 정리를 검사한다(비-Linux는 실기 항목 SKIP).
+[README 테스트](../../README.md#테스트) 명령으로 코드 500줄 상한, 송신 호출 부재, 고정·경계 프레임 파싱, DNS 응답 경계 조건, 5종 분석의 모의 수집·판정을 검사한다. 캡처 오류 처리와 종료 동작은 Linux 실기 검사에 포함한다.
 
-TUI는 `python3 src/tui.py --selfcheck`로 `.pcap` 리더(리틀/빅 엔디언·µs/ns·절단/오류 검출), 샘플 데모 적재, 3-패널(목록·상세·Hex/ASCII) 렌더링·스크롤·검색 필터·일시정지·pcap 저장 동작을 비-TTY 환경에서도 자동 검증한다.
+Rust 자체 점검은 데모 프레임의 파싱과 화면 검색을 확인한다. Cargo 테스트는 14개 프레임의 요약·상세 출력을 기존 Python 구현에서 저장한 기준 데이터와 대조하고 ICMP 인용 필터, pcap의 엔디언·시간 단위와 절단 처리를 검사한다.
 
 ### Linux 실기 검사
 
-1. [시작하기](../../README.md#시작하기)로 Python 버전과 인터페이스를 확인한다(`lo`는 MAC 대조 제외).
+1. [시작하기](../../README.md#시작하기)에 따라 캡처 인터페이스를 확인한다. `lo`에서는 MAC 대조를 생략한다.
 2. `tshark`, `wireshark`, `dig`, `curl`, `arping`, `ping`, `nslookup`, `netstat`, `traceroute`, `timeout`을 준비한다.
-3. 일반 사용자 셸에서 `sudo -v && ./scripts/verify.sh eth0`를 실행한다(비-root 캡처 실패 검사를 위해 root 직접 실행 금지).
-4. 자체 프로그램의 `-v` 출력 및 저장 `.pcap`을 Wireshark와 대조해 5종 명령어의 정상 동작을 검증한다.
+3. [README 테스트](../../README.md#테스트)의 Linux 실기 검사로 자동 판정을 확인하고, [사용 방법](../../README.md#사용-방법)의 수집 명령으로 5종 분석 자료를 보존한다.
+4. 수집한 `.pcap`을 Wireshark에서 열고 같은 프레임의 필드를 자체 `-v` 출력과 대조한다. 아래 기준에 따라 명령 출력과 패킷 흐름을 연결한다. 결과서에 명령 출력의 근거, pcap 파일명·프레임 번호, 자체 출력과 Wireshark에서 대조한 필드 및 판정을 남긴다. 발표 영상에서도 같은 사례를 사용한다.
 
 | 대상 | Wireshark·자체 출력 대조 항목 |
 | --- | --- |
-| `nslookup` | UDP 53 질의·응답, DNS 헤더·`qname`·IN/A `answers` 및 `-v`의 `[Wire] hex=...` |
-| `curl` | TCP 3-way handshake(원본 `seq`·`ack`), HTTP 요청·응답 첫 줄, FIN/RST 종료 |
-| `netstat` | `netstat -an`의 로컬·원격 주소·포트·상태와 `curl` TCP 스트림 일치 여부 |
-| `ping` | ICMP Echo Request(`type=8`)·Reply(`type=0`) 쌍의 `csum`·`id`·`seq`·IPv4 `ttl`·`[Payload]` |
-| `traceroute` | 송신 UDP(`ttl`, IPv4 `id`, `dport` 33434~)와 ICMP `type=11/0`·`type=3/3`의 `[Quoted]` 원본 IPv4·UDP 포트 및 `--host`/`--port` 필터 일치 여부 |
+| `nslookup` | UDP 53 질의와 응답을 DNS 트랜잭션 ID와 통신 양 끝점으로 짝짓는다. 명령 출력의 조회 이름과 IPv4 응답을 `qname`·IN/A `answers`와 대조하고 DNS 헤더와 `-v`의 `[Wire] hex=...`를 확인한다. |
+| `curl` | 평문 HTTP URL을 사용한다. TCP 연결 수립(`seq`·`ack` 원본), HTTP 요청·응답 첫 줄, 연결 종료(FIN/RST)를 시간순으로 확인하고 요청 대상과 응답 상태를 `curl -v` 출력과 대조한다. |
+| `netstat` | `netstat -an`은 로컬 소켓을 조회한다. `curl` 연결 중과 종료 후의 시간표시가 있는 출력에서 로컬·원격 주소와 포트 및 TCP 상태를 확인하고, 같은 세션의 캡처 시각과 패킷 흐름에 대응시킨다. |
+| `ping` | 반대 방향의 Echo Request(`type=8`)와 Reply(`type=0`)를 같은 `id`·`seq`로 짝짓고 `csum`·IPv4 `ttl`·`[Payload]`를 확인한다. 명령의 수신 개수를 짝지은 응답 수와 비교하고, 각 쌍의 캡처 시간차를 명령의 RTT와 대조해 차이를 기록한다. |
+| `traceroute` | 송신 UDP의 TTL과 목적지 포트(기본 33434부터)를 기록한다. ICMP `[Quoted]`의 원본 IPv4 주소·`id`·UDP 포트로 탐사와 응답을 짝짓고, 중간 홉 Time Exceeded(11/0)와 목적지 Port Unreachable(3/3)을 명령 출력의 각 홉과 대조한다. 출력의 `*`는 응답 시간 초과로 기록하고, 수신한 ICMP 응답은 인용 주소·포트로 필터링해도 남는지 확인한다. |
 
-스크립트가 트래픽을 발생시켜 [완료 기준](../01-func/01-requirements.md#완료-기준), 필터·통계, 장애 4종을 [verify.sh](../../scripts/verify.sh) 기준으로 대조한다.
+[과제설명서 11쪽](../3차-과제설명서.pdf#page=11)은 `nslookup`·`curl`·`netstat`의 상세 실습을 2차 과제설명서로 안내한다. 위 표는 현재 프로젝트의 대조 기준이다.
+
+IPv4·TCP 필드는 `tshark -E occurrence=f`로 최외곽 값을 대조하며, TCP 비교에서는 IPv4 단편을 제외한다. 5종 명령어 판정은 Rust의 상세 캡처 출력과 명령 결과를 비교하고, `traceroute`의 ICMP 인용 프레임을 `tshark`로도 확인한다. `traceroute` 응답이 차단되면 중간 홉에서 `11/0`, 목적지에서 `3/3`을 반환하는 서버를 `TRACE_TARGET`으로 지정한다.
 
 ### 결과 판정
 
 FAIL은 0이어야 하며, 도구·트래픽 부족으로 발생한 필수 SKIP은 환경을 갖춰 재실행해 해소해야 완료 기준을 충족한다.
 
-- **최신 Linux 실기 판정**: Ubuntu Linux(`wlo1`)에서 `TRACE_HOPS=12 ./scripts/verify.sh wlo1` 실행 결과 `PASS 19 / FAIL 0 / SKIP 0`(정적 5, 실기 `tshark` 대조 4, 필터·통계 5, 장애 주입 4, 5종 명령어 연계 1)을 확인했다. `python3 src/capture.py`, `python3 src/tui.py --selfcheck`, PTY 렌더링·2,021프레임 퍼징, `check_docs.py`(0건)도 모두 통과했다.
+- macOS 오프라인 결과는 `PASS 8 / FAIL 0 / SKIP 2`다. 실시간 캡처와 5종 명령어 연계 판정은 Linux 실습 환경에서 수행해야 한다.
+- Wireshark 수동 대조: 저장소에서 5종의 프레임별 대조 기록을 확인할 수 없다. 기존 자료를 확보하거나 Linux에서 다시 수집한 뒤, 위 절차로 각 명령의 판정과 근거를 기록한다.

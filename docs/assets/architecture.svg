@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1568" height="452" viewBox="0 0 1568 452" role="img" aria-labelledby="title desc">
   <title id="title">wirefish 시스템 아키텍처</title>
-  <desc id="desc">네트워크 프레임을 계층별로 분석하는 수신 전용 패킷 캡처 CLI. Linux 인터페이스 수신에서 파싱·필터를 거쳐 출력·pcap·검증으로 이어지는 처리 흐름이며 화살표는 소스 의존성이 아니다. capture.py가 소켓 수신과 pcap 저장을, parse.py가 계층별 파싱을, output.py가 필터·출력·통계를 맡는다. Linux 실기 재검증은 실기 환경 실행을 기다리고 있다.</desc>
+  <desc id="desc">Linux 인터페이스에서 수신한 원시 프레임을 파싱하고 필터를 통과한 패킷을 화면·통계·pcap에 반영한다.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif; fill: #1A2028; }
     .heading { font-size: 27px; font-weight: 700; }
@@ -20,9 +20,9 @@
     <text x="24" y="154" class="subtitle">AF_PACKET · SOCK_RAW</text>
     <text x="24" y="181" class="subtitle">root 또는 CAP_NET_RAW</text>
     <path d="M24 200H376" stroke="#DBDEE3"/>
-    <text x="24" y="233" class="role">capture.py · open_socket</text>
+    <text x="24" y="233" class="role">소켓</text>
     <text x="24" y="264" class="body">인터페이스 바인드 · 송신 없음</text>
-    <text x="24" y="315" class="role">sniff</text>
+    <text x="24" y="315" class="role">프레임 수신</text>
     <text x="24" y="346" class="body">타임스탬프·원시 프레임 · EINTR 재시도</text>
   </g>
   <g transform="translate(584 24)">
@@ -31,13 +31,11 @@
     <g class="icon" transform="translate(32 32)" aria-hidden="true"><rect x="4" y="5" width="40" height="10" rx="3"/><rect x="4" y="19" width="40" height="10" rx="3"/><rect x="4" y="33" width="40" height="10" rx="3"/><path d="M10 10h8M10 24h14M10 38h20"/></g>
     <text x="104" y="63" class="label">02 | 핵심 처리</text>
     <text x="24" y="126" class="heading">파싱 · 필터</text>
-    <text x="24" y="154" class="subtitle">Python 3.10+ 표준 라이브러리</text>
-    <text x="24" y="181" class="subtitle">struct 기반 계층별 디스패치</text>
     <path d="M24 200H376" stroke="#DBDEE3"/>
-    <text x="24" y="233" class="role">parse.py</text>
-    <text x="24" y="264" class="body">pkt 딕셔너리 · 길이·DNS 경계 검증</text>
-    <text x="24" y="315" class="role">output.py</text>
-    <text x="24" y="346" class="body">match 필터 · Stats 통계 · show</text>
+    <text x="24" y="233" class="role">계층별 파싱</text>
+    <text x="24" y="264" class="body">헤더 길이·DNS 경계 검증</text>
+    <text x="24" y="315" class="role">패킷 필터</text>
+    <text x="24" y="346" class="body">프로토콜·주소·포트</text>
   </g>
   <g transform="translate(1144 24)">
     <rect width="400" height="404" rx="14" fill="#FFFFFF" stroke="#DBDEE3"/>
@@ -47,7 +45,7 @@
     <text x="24" y="126" class="heading">결과 출력</text>
     <text x="24" y="154" class="subtitle">stdout 패킷·통계 · stderr 오류</text>
     <path d="M24 200H376" stroke="#DBDEE3"/>
-    <text x="24" y="233" class="role">PcapWriter</text>
+    <text x="24" y="233" class="role">파일 출력</text>
     <text x="24" y="264" class="body">pcap 저장 · 캡처 전 파일 오픈</text>
     <text x="24" y="315" class="role">verify.sh · collect-analysis.sh</text>
     <text x="24" y="346" class="body">tshark 대조 · 5종 명령어 수집</text>
