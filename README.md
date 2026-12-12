@@ -66,7 +66,7 @@ sudo ./target/release/wirefish tui -i eth0 -p tcp -w out.pcap  # Linux 실시간
 
 ## 테스트
 
-검증 스크립트는 수집 결과를 검사할 때 Python 3.10 이상을 사용한다.
+검증 스크립트는 수집 결과를 검사할 때 Python 3.13.18을 사용한다.
 
 일반 사용자 셸에서 실행한다(비-root 캡처 실패도 검증하므로 스크립트 자체를 root로 실행하지 않는다; 상세는 [검증 전략](docs/04-test/01-verification.md#검증-전략)).
 
